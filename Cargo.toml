@@ -1,0 +1,13 @@
+[package]
+name = "ipc"
+version = "0.1.0"
+edition = "2021"
+description = "sec-004: local IPC framework — Unix sockets, challenge-response auth, failclosed-gated dispatch"
+
+[dependencies]
+failclosed = { path = "../failclosed" }
+blake3 = "1"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
