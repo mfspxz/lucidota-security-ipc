@@ -11,6 +11,7 @@
 //! a security boundary on its own (any on-device app can reach it) — the
 //! shared token + policy gate is.
 
+mod organelle;
 use failclosed::{Policy, Request, Verdict};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
