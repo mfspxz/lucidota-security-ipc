@@ -17,7 +17,15 @@
 
 - **Replays older than the 8192-call window:** evicted nonces are forgotten.
   Window-flooding to evict a target nonce is possible for an authenticated
-  caller — who can already call directly, bounding the impact.
+  caller — who can already call directly, bounding the impact. Eviction
+  needs no policy-allowed or even known method: unknown-method frames record
+  their nonces too (gate runs before dispatch), confirmed R-4 lane E `w4_e05`.
+- **Server restarts:** the dedup set is per-server-lifetime in-memory state.
+  A new instance on the same socket path forgets every nonce; a captured
+  frame replays cleanly against it (confirmed R-4 lane E `w4_e14`; the new
+  instance's own window then works normally). The fix's claim is
+  instance-scoped (R-11 below); cross-instance replay resistance would need
+  a persistent nonce store — a design change, not a patch.
 - **Credential theft:** an attacker holding a valid principal token is a
   legitimate caller as far as this crate is concerned. Replay protection
   bounds a stolen-*frame* attacker, not a stolen-*token* attacker.
