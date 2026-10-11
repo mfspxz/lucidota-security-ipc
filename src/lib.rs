@@ -4,6 +4,8 @@
 //! - length-prefixed JSON frames (max 1 MiB),
 //! - challenge-response authentication: server sends 32-byte challenge,
 //!   client replies BLAKE3(shared_token || challenge); token never crosses the wire,
+//! - per-call nonce: every call carries 16 client-random bytes; the server
+//!   rejects any duplicate nonce (replay protection within a dedup window),
 //! - per-connection principal; every call gated by a failclosed `Policy`,
 //! - socket file created with 0700 dir / 0600 socket where possible.
 //!
@@ -14,7 +16,7 @@
 mod organelle;
 use failclosed::{Policy, Request, Verdict};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -22,6 +24,10 @@ use std::time::Duration;
 use thiserror::Error;
 
 pub const MAX_FRAME: usize = 1024 * 1024;
+
+/// Server-side replay-dedup window: the last N call nonces are remembered.
+/// Replays older than the window are the documented residual (see BOUNDS.md).
+pub const NONCE_WINDOW: usize = 8192;
 
 #[derive(Error, Debug)]
 pub enum IpcError {
@@ -37,6 +43,8 @@ pub enum IpcError {
     Denied(String),
     #[error("unknown method: {0}")]
     UnknownMethod(String),
+    #[error("replay detected: duplicate call nonce")]
+    ReplayDetected,
     #[error("handler error: {0}")]
     Handler(String),
 }
@@ -63,6 +71,9 @@ pub struct Call {
     pub method: String,
     pub resource: String,
     pub params: serde_json::Value,
+    /// base64 of 16 client-random bytes, fresh per call. The server rejects
+    /// any duplicate within NONCE_WINDOW (replay protection, F-RT2 fix).
+    pub nonce: String,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -125,12 +136,15 @@ fn getrandom_fill(buf: &mut [u8]) -> Result<(), IpcError> {
 /// A method handler: receives params, returns JSON or an error string.
 pub type Handler = Box<dyn Fn(&serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync>;
 
-/// Server-side: token per principal, method handlers, failclosed policy.
+/// Server-side: token per principal, method handlers, failclosed policy,
+/// replay-dedup set (shared across connections for the server's lifetime).
 pub struct IpcServer {
     sock_path: PathBuf,
     tokens: HashMap<String, Vec<u8>>,
     handlers: HashMap<String, Handler>,
     policy: Policy,
+    seen_nonces: HashSet<Vec<u8>>,
+    nonce_order: VecDeque<Vec<u8>>,
 }
 
 impl IpcServer {
@@ -140,6 +154,8 @@ impl IpcServer {
             tokens: HashMap::new(),
             handlers: HashMap::new(),
             policy: Policy::deny_by_default(),
+            seen_nonces: HashSet::new(),
+            nonce_order: VecDeque::new(),
         }
     }
 
@@ -176,6 +192,22 @@ impl IpcServer {
         }
     }
 
+    /// Record a call nonce. Returns false if the nonce was already seen
+    /// (a replay). Evicts oldest entries past NONCE_WINDOW — the documented
+    /// residual: replays older than the window are not detected (BOUNDS.md).
+    fn note_nonce(&mut self, nonce: Vec<u8>) -> bool {
+        if !self.seen_nonces.insert(nonce.clone()) {
+            return false;
+        }
+        self.nonce_order.push_back(nonce);
+        if self.nonce_order.len() > NONCE_WINDOW {
+            if let Some(old) = self.nonce_order.pop_front() {
+                self.seen_nonces.remove(&old);
+            }
+        }
+        true
+    }
+
     fn handle_one(&mut self, mut stream: UnixStream) -> Result<(), IpcError> {
         stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
         let principal = self.authenticate(&mut stream)?;
@@ -187,6 +219,19 @@ impl IpcServer {
                 Err(e) => return Err(e),
             };
             let call: Call = serde_json::from_slice(&raw).map_err(|_| IpcError::BadFrame)?;
+            // F-RT2 fix: replay gate BEFORE policy dispatch. A duplicate
+            // nonce is rejected even when the caller is authenticated and
+            // the policy would allow the call.
+            let nonce_bytes = b64d(&call.nonce).map_err(|_| IpcError::BadFrame)?;
+            if nonce_bytes.len() != 16 || !self.note_nonce(nonce_bytes) {
+                let reply = Reply {
+                    ok: false,
+                    result: serde_json::Value::Null,
+                    error: Some("replay detected: duplicate call nonce".to_string()),
+                };
+                write_frame(&mut stream, &frame_json(&reply)?)?;
+                continue;
+            }
             let handler = match self.handlers.get(&call.method) {
                 Some(h) => h,
                 None => {
@@ -299,16 +344,26 @@ impl IpcClient {
         resource: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, IpcError> {
-        let call = Call {
+        let mut nonce = [0u8; 16];
+        getrandom_fill(&mut nonce)?;
+        self.send_call(&Call {
             method: method.into(),
             resource: resource.into(),
             params,
-        };
-        write_frame(&mut self.stream, &frame_json(&call)?)?;
+            nonce: b64e(&nonce),
+        })
+    }
+
+    /// Send a fully-formed call frame (used by `call()` and by tests that
+    /// resend a captured frame to prove replay rejection).
+    pub fn send_call(&mut self, call: &Call) -> Result<serde_json::Value, IpcError> {
+        write_frame(&mut self.stream, &frame_json(call)?)?;
         let raw = read_frame(&mut self.stream)?;
         let reply: Reply = serde_json::from_slice(&raw).map_err(|_| IpcError::BadFrame)?;
         if reply.ok {
             Ok(reply.result)
+        } else if reply.error.as_deref() == Some("replay detected: duplicate call nonce") {
+            Err(IpcError::ReplayDetected)
         } else {
             Err(IpcError::Handler(
                 reply.error.unwrap_or_else(|| "unknown".into()),
@@ -429,5 +484,36 @@ mod tests {
     fn truncated_frame_rejected() {
         let mut buf: &[u8] = &[0, 0, 0, 10, 1, 2, 3]; // claims 10 bytes, has 3
         assert!(matches!(read_frame(&mut buf), Err(IpcError::BadFrame)));
+    }
+
+    // PROPERTY (F-RT2 fix, instance-only): resending a captured call frame
+    // byte-for-byte (same nonce) is rejected as a replay, while a fresh call
+    // with a fresh nonce succeeds.
+    #[test]
+    fn replayed_call_frame_rejected() {
+        let sock = test_sock("replay");
+        let (tx, rx) = mpsc::channel();
+        spawn_server(sock.clone(), tx, 1);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut c = IpcClient::connect(&sock, "alice", b"alice-token-123").unwrap();
+        // Build the call manually so we hold the exact bytes to resend.
+        let mut nonce = [0u8; 16];
+        getrandom_fill(&mut nonce).unwrap();
+        let call = Call {
+            method: "echo".into(),
+            resource: "res".into(),
+            params: serde_json::json!({"x": 1}),
+            nonce: b64e(&nonce),
+        };
+        let r1 = c.send_call(&call).unwrap();
+        assert_eq!(r1, serde_json::json!({"x": 1}));
+        // Replay the identical frame: must be rejected.
+        match c.send_call(&call) {
+            Err(IpcError::ReplayDetected) => {}
+            other => panic!("expected ReplayDetected, got {:?}", other.is_ok()),
+        }
+        // A fresh nonce still works — the gate is replay-only, not a lockout.
+        let r3 = c.call("echo", "res", serde_json::json!({"x": 2})).unwrap();
+        assert_eq!(r3, serde_json::json!({"x": 2}));
     }
 }

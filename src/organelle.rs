@@ -264,8 +264,8 @@ mod tests {
                 }),
             )
             .expect("roundtrip");
-        assert_eq!(out["ok"], true);
-        assert_eq!(out["result"]["ping"], 1);
+        assert_eq!(out.output["ok"], true);
+        assert_eq!(out.output["result"]["ping"], 1);
 
         // wrong token -> auth fails, auth_ok=false (no panic, no leak)
         let probe = host
@@ -276,7 +276,7 @@ mod tests {
                 serde_json::json!({"principal": "intruder", "token": "bad-token"}),
             )
             .expect("auth_probe");
-        assert_eq!(probe["auth_ok"], false);
+        assert_eq!(probe.output["auth_ok"], false);
 
         // missing required input -> clean failure, still receipted
         // (roundtrip's ephemeral server registers the supplied principal/token
