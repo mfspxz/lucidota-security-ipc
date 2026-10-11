@@ -106,3 +106,15 @@ nonces: held; window-eviction: residual confirmed).
 ## Test counts (measured 2026-10-10, post-wave)
 `cargo test -p ipc`: 11 passed, 0 failed (unchanged).
 Re-attack probes live in the redteam crate (17-probe wave, 16/17 green).
+
+## BRUTAL-AUDIT ROLLOUT ROUND 3 — LANE 6 (2026-10-10)
+
+**Scope:** CallOk migration verification for the 6 security crates round 2
+deliberately left for their owners (in-flight WIP).
+
+**This repo:**
+- Commit(s): none needed — owner (round-2 lane 2) had already applied the
+  CallOk migration (out.output["ok"] etc. present in src/organelle.rs).
+- Tests: 11/11 verified green with the new CallOk shape.
+- Method: verify-only. The other lane's WIP (src/lib.rs, src/organelle.rs
+  re-attack changes) left unstaged and untouched.
